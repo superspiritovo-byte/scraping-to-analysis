@@ -8,3 +8,9 @@ __pycache__/
 .vscode/
 *.log
 .streamlit/secrets.toml
+.work/
+outputs/taobao/
+*.mhtml
+outputs/resume-evidence/data.json
+outputs/resume-evidence/*.inspect.ndjson
+outputs/resume-evidence/*preview.png

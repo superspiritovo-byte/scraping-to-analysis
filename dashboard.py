@@ -6,6 +6,7 @@ import altair as alt
 import streamlit as st
 
 from dashboard_data import LABELS, PRICE, filter_data, load_data, load_mysql_data
+from dashboard_data import warehouse_batches, load_warehouse
 
 BASE = Path(__file__).resolve().parent
 st.set_page_config(page_title="笔记本商品观察台", page_icon="📊", layout="wide")
@@ -22,6 +23,41 @@ h1 {font-weight:750!important; letter-spacing:-.04em;}
 </style>
 """, unsafe_allow_html=True)
 
+# Streamlit 的多选箭头在展开时仍会触发打开。复用键盘 Escape 的关闭逻辑。
+st.html("""
+<style>
+[data-testid="stMultiSelect"] button[aria-haspopup="listbox"][aria-expanded="true"] svg {
+    transform: rotate(180deg);
+}
+</style>
+<script>
+if (!window.laptopFilterToggle) {
+    window.laptopFilterToggle = true;
+    const arrow = '[data-testid="stMultiSelect"] button[aria-haspopup="listbox"]';
+    let closing = null;
+    document.addEventListener('pointerdown', event => {
+        closing = null;
+        const button = event.target.closest(arrow);
+        if (!button || event.button !== 0 || button.getAttribute('aria-expanded') !== 'true') return;
+        closing = button;
+        event.preventDefault();
+        event.stopPropagation();
+        const input = button.closest('[data-testid="stMultiSelect"]').querySelector('input');
+        input.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Escape', code: 'Escape', bubbles: true, cancelable: true
+        }));
+    }, true);
+    document.addEventListener('click', event => {
+        if (closing && closing.contains(event.target)) {
+            event.preventDefault();
+            event.stopPropagation();
+        }
+        closing = null;
+    }, true);
+}
+</script>
+""", unsafe_allow_javascript=True)
+
 st.title("笔记本商品观察台")
 st.caption("从采集到分析 · 探索商品展示价格，核对数据细节")
 secrets_path = BASE / ".streamlit" / "secrets.toml"
@@ -35,24 +71,67 @@ if secrets_path.exists():
         st.error("本机 secrets.toml 配置无法读取，请检查 TOML 格式。")
         st.stop()
 source_label = "MySQL 清洗视图" if mysql_config is not None else "CSV 文件"
+
+
+def reset_filters():
+    for key in ("keyword", "budget", "notes", "duplicates", "order", "品牌", "店铺名称", "发货地区"):
+        st.session_state.pop(key, None)
+    st.session_state.pop("menu_versions", None)
+
+
+def close_menu(key, widget):
+    # 保留已选项，重新创建刚操作的下拉框，使弹层收起。
+    versions = st.session_state.setdefault("menu_versions", {})
+    versions[key] = versions.get(key, 0) + 1
+    st.session_state[f"{key}_{versions[key]}"] = st.session_state[widget]
+
+
+def pick(label, options, key, default=None):
+    version = st.session_state.get("menu_versions", {}).get(key, 0)
+    widget = key if not version else f"{key}_{version}"
+    return st.multiselect(label, options, key=widget, default=None if version else default,
+                          placeholder="全部" if default is None else "请选择价格说明",
+                          on_change=close_menu, args=(key, widget))
+
+
+folder = BASE / "outputs" / "taobao"
+batches = sorted(folder.glob("chrome_????????_??????.csv"), reverse=True)
+warehouse = "MySQL 数据仓库"
+choices = [source_label, *[p.name for p in batches]]
+if mysql_config is not None:
+    choices.extend([warehouse, "CSV 文件"])
+initial = 1 if batches and st.query_params.get("batch") == "latest" else 0
+if warehouse in choices and st.query_params.get("batch") == "warehouse":
+    initial = choices.index(warehouse)
+source_label = st.sidebar.selectbox("数据来源", choices, index=initial,
+                                    key="source", on_change=reset_filters)
 st.caption(f"数据来源：{source_label} · 页面每次重新运行都会读取最新数据")
 st.button("刷新数据", key="refresh_data")
+overview = None
 try:
-    df = load_mysql_data(mysql_config) if mysql_config is not None else load_data(BASE / "taobao_laptops_50.csv")
+    if source_label == warehouse:
+        available = warehouse_batches(mysql_config)
+        if not available:
+            st.info("暂无数仓批次，请先导入商品数据。")
+            st.stop()
+        batch = st.sidebar.selectbox("采集批次", available, key="warehouse_batch", on_change=reset_filters)
+        df, overview, prices, rankings = load_warehouse(mysql_config, batch)
+        st.caption(f"{batch} · {df['页码'].nunique()} 页 · DWD 明细与 ADS 汇总数量一致")
+    elif source_label.endswith(".csv"):
+        df = load_data(folder / source_label)
+        st.caption(f"{df['关键词'].iloc[0]} · 已保存 {df['页码'].nunique()} 页 · 按商品 ID 去重")
+    else:
+        df = load_mysql_data(mysql_config) if source_label == "MySQL 清洗视图" else load_data(BASE / "taobao_laptops_50.csv")
 except (OSError, ValueError) as exc:
     st.error(f"无法读取商品数据：{exc}")
-    st.info("请检查 MySQL 本机配置和清洗视图；未配置 MySQL 时检查 taobao_laptops_50.csv。修正后点击刷新数据。")
+    st.info("可以切换左侧数据来源，或修正后点击刷新数据。")
     st.stop()
 
 minimum, maximum = float(df[PRICE].min()), float(df[PRICE].max())
 note_options = sorted(df["价格说明"].unique().tolist())
 
 
-def reset_filters():
-    for key in ("keyword", "budget", "notes", "duplicates", "order"):
-        st.session_state.pop(key, None)
-
-
+dimensions = [c for c in ("品牌", "店铺名称", "发货地区") if c in df]
 with st.sidebar:
     st.header("筛选商品")
     st.caption(f"本地样本 · 共 {len(df)} 条")
@@ -62,24 +141,38 @@ with st.sidebar:
     else:
         budget = (minimum, maximum)
         st.caption(f"所有商品均为 ¥{minimum:,.2f}")
-    notes = st.multiselect("价格说明", note_options, default=note_options, key="notes")
+    notes = pick("价格说明", note_options, "notes", note_options)
+    filters = {c: pick(c, sorted(df[c].unique()), c) for c in dimensions}
     duplicates = st.checkbox("仅看同名待核查商品", key="duplicates")
     st.button("重置筛选", key="reset_filters", on_click=reset_filters, width="stretch")
     st.divider()
     st.caption("筛选范围包含两端价格。清空价格说明将不显示商品。")
     st.caption("同名仅作标记，不自动删除。链接保留采集时的原地址，可能经过广告跳转。")
 
-selected = filter_data(df, keyword, budget, notes, duplicates)
+selected = filter_data(df, keyword, budget, notes, False)
+for col, options in filters.items():
+    if options:
+        selected = selected[selected[col].isin(options)]
+total = len(selected)
+if duplicates:
+    selected = selected[selected["同名待核查"]]
+    st.info(f"仅看同名待核查商品 · 其他条件匹配 {total} 条，其中同名 {len(selected)} 条。取消左侧勾选可查看全部匹配项。")
 st.caption(f"当前显示 {len(selected)} / {len(df)} 条 · 以下指标、图表和明细均随筛选更新")
+whole = overview is not None and len(selected) == len(df)
+if overview is not None:
+    st.caption("整批概览和价格区间来自 ADS" if whole else "当前指标与图表由筛选后的 DWD 明细重新计算")
 metrics = st.columns(5)
 metrics[0].metric("商品数量", f"{len(selected)}", help=f"占全部样本 {len(selected) / len(df):.0%}")
 for column, title, method in zip(metrics[1:], ["平均展示价", "价格中位数", "最低展示价", "最高展示价"], ["mean", "median", "min", "max"]):
     value = getattr(selected[PRICE], method)() if len(selected) else None
+    if whole:
+        value = overview[("avg" if method == "mean" else method) + "_price"]
     column.metric(title, f"¥{value:,.2f}" if value is not None else "—")
 
 st.write("")
 if selected.empty:
-    st.info("没有符合条件的商品。请扩大价格范围、调整关键词，或点击左侧「重置筛选」。")
+    if not duplicates or not total:
+        st.info("没有符合条件的商品。请调整筛选条件，或点击左侧「重置筛选」。")
     st.stop()
 
 left, right = st.columns([1, 1.25], gap="large")
@@ -88,6 +181,8 @@ with left:
     st.caption("按固定区间比较商品数量")
     counts = selected["价格区间"].value_counts(sort=False).rename_axis("价格区间").reset_index(name="商品数量")
     counts["价格区间"] = counts["价格区间"].astype(str)
+    if whole:
+        counts = prices[["价格区间", "商品数量"]]
     bars = alt.Chart(counts).mark_bar(color="#2475bc", cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
         x=alt.X("价格区间:N", sort=LABELS, axis=alt.Axis(labelAngle=0, labelLimit=160), title=None),
         y=alt.Y("商品数量:Q", axis=alt.Axis(tickMinStep=1), title="条"),
@@ -111,13 +206,35 @@ with right:
     )
     st.altair_chart((histogram + lines).properties(height=280), width="stretch")
 
+if whole:
+    st.subheader("整批商品数量排名")
+    st.caption("按商品数量取前十名，并列全部保留。未识别的组不参与排名，占比按整批计算。")
+    tabs = st.tabs(list(rankings))
+    for tab, table in zip(tabs, rankings.values()):
+        tab.dataframe(table, hide_index=True, width="stretch")
+
+if dimensions:
+    st.subheader("商品分组与付款热度")
+    st.caption("品牌由标题推断，可能误判。地区按页面原文展示。1万+人付款按 10000 作为展示下限，缺失值不计入中位数。")
+    group = st.radio("分组依据", [*dimensions, "价格区间"], horizontal=True)
+    summary = selected.groupby(group, observed=True).agg(
+        商品数=(PRICE, "size"), 展示价中位数=(PRICE, "median"),
+        有付款信息的商品数=("付款人数展示下限", "count"),
+        付款人数展示下限中位数=("付款人数展示下限", "median"),
+    ).round(2).reset_index()
+    if group != "价格区间":
+        summary = summary.sort_values("商品数", ascending=False)
+    st.dataframe(summary, hide_index=True, width="stretch")
+
 st.divider()
 table_heading, order_column = st.columns([3, 1])
 table_heading.subheader("商品明细")
 order = order_column.selectbox("排序方式", ["页面原始顺序", "价格从低到高", "价格从高到低"], key="order", label_visibility="collapsed")
 if order != "页面原始顺序":
     selected = selected.sort_values(PRICE, ascending=order == "价格从低到高", kind="stable")
-view = selected[["名称", PRICE, "价格说明", "同名待核查", "商品链接"]]
+view = selected[["名称", PRICE, "价格说明", *dimensions,
+                 *[c for c in ("付款人数展示值", "商品ID", "页码", "采集时间") if c in selected],
+                 "同名待核查", "商品链接"]]
 st.dataframe(view, hide_index=True, width="stretch", height=420, column_config={
     "名称": st.column_config.TextColumn("商品名称", width="large"),
     PRICE: st.column_config.NumberColumn("展示价格（元）", format="¥%.2f"),

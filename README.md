@@ -1,5 +1,69 @@
 # scraping-to-analysis
 
+## 第九课 · Windows 每日调度
+
+在项目目录中运行 ` .\scripts\register_etl.ps1 -At '20:00'` 即可首次注册。
+已注册的任务可在 Windows 任务计划程序的“任务计划程序库”里查找
+`ScrapingToAnalysis-DailyETL`，双击进入“触发器”修改时间，或右键禁用。
+任务通过项目虚拟环境的 pythonw.exe 后台运行 run_etl.py，依赖当前用户已登录、
+MySQL 可用和项目路径不变。允许错过计划后补跑，已有实例运行时跳过新实例。
+只处理按文件名排序最新的一个批次，不会打开浏览器。请在计划时间前完成采集。
+
+```powershell
+# 查看上次执行时间、结果码和下次运行时间
+Get-ScheduledTaskInfo -TaskName 'ScrapingToAnalysis-DailyETL'
+Get-Content .\logs\etl.log -Encoding utf8 -Tail 7
+```
+
+## 第八课 · 一键入库与数仓核验
+
+先在本机 MySQL 执行 `sql/01_ods.sql`、`03_dwd.sql`、`05_dws.sql`、`06_ads.sql`，
+配置本机 `.streamlit/secrets.toml` 的 mysql 连接。采集结束后在项目根目录运行。
+
+```powershell
+# 试跑最新的 Chrome 批次，检查后回滚
+.\.venv\Scripts\python.exe .\run_etl.py --dry-run
+# 正式处理指定批次，省略路径会按文件名时间选择最新批次
+.\.venv\Scripts\python.exe .\run_etl.py .\outputs\taobao\chrome_20261219_171204.csv
+```
+
+只读取新版 12 列 CSV。文件名去掉扩展名作为批次编号，重命名会被当成新批次。
+同批次新增商品可补入，已有商品内容冲突则停止。清洗和聚合由 MySQL 视图完成。
+缺少付款信息、品牌或省份会记录提醒。无效价格、缺少名称、无法解析的付款文本
+或汇总不一致会阻止提交。日志在 `logs/etl.log`，成功退出码为 0，运行失败为 1。
+脚本不启动浏览器或定时任务，无法判断采集是否已完成全部目标页。
+
+## Chrome 多页商品采集与看板
+
+Windows 下，在一个普通 Chrome 窗口中打开淘宝“笔记本电脑”第 1 页。
+先确认另存为格式是“网页（单个文件）”即 MHTML，再取消保存。
+保持当前标签在前台，采集会使用另存为窗口。遇到登录或验证时请手动处理。
+
+```powershell
+.\.venv\Scripts\python.exe taobao_chrome.py --pages 20
+.\.venv\Scripts\python.exe -m streamlit run dashboard.py
+```
+
+在看板左侧“数据批次”选择对应的 chrome CSV。原有 MySQL 或 CSV 默认数据源保留。
+采集每页写入一次 `outputs/taobao/`，同一商品 ID 保留首次出现的记录。
+如中断，打开最后保存页，给采集命令追加 `--resume .\outputs\taobao\实际文件名.csv`，
+页数仍填目标总页数。仅支持新版 12 列文件。搜索排名会变化，跨时段续采可能遗漏商品。
+
+品牌通过标题关键词推断，冲突或无匹配标为“待核查”。地区保留页面展示粒度。
+付款人数保留展示文本，统计时将“1万+人付款”按下限 10000 处理，缺失不计入中位数。
+每行代表搜索样本中的一个商品 ID，不能据此推断实际销量、市场份额或价格对销量的因果影响。
+商品链接按 ID 构造，未逐一验证。新批次独立于下方 50 条样本的 Excel 和 MySQL 练习。
+
+## Excel 实践与样本分析
+
+已补充 Excel 原生数据透视表、函数核对和简易看板。
+工作簿在 `outputs/resume-evidence/商品数据分析.xlsx`。
+制作步骤、数据口径、真实分析发现和简历描述见
+[商品样本分析与 Excel 使用](docs/商品样本分析与Excel使用.md)。
+只读 SQL 分析脚本为 `sql/sample_price_analysis.sql`。
+当前 50 条样本中低于 5000 元的记录占 58%；均价比中位数高约 27%，
+因此同时展示均价、中位数及分区间数量。结论仅描述当前样本，不代表市场需求。
+
 Python 数据采集与分析学习项目：使用 Scrapling 采集数据、pandas 清洗统计、Matplotlib 绘制图表。
 
 ## 项目内容
